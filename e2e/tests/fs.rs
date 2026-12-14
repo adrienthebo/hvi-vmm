@@ -140,6 +140,34 @@ fn tree_with_absolute_symlinks_is_removed_and_recreated() {
     );
 }
 
+// The guest looks the directory up before the host replaces it, so the export
+// holds the replaced directory's inode. The guest keeps a lookup for at most
+// five seconds, and the test waits past that before it looks again.
+#[test]
+fn directory_replaced_on_the_host_is_seen_by_the_guest() {
+    let dir = export_dir("export");
+    let replaced = dir.join("replaced");
+    std::fs::create_dir(&replaced).unwrap();
+    std::fs::write(replaced.join("before"), "").unwrap();
+    let export = FsExport::new(&dir, "export");
+    let vm = Vm::builder().fs(&export).boot();
+    mount(&vm, "export");
+    vm.sh("ls /mnt/export/replaced").assert_success();
+    std::fs::remove_dir_all(&replaced).unwrap();
+    std::fs::create_dir(&replaced).unwrap();
+    std::fs::write(replaced.join("after"), "").unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    let listing = vm.sh("ls /mnt/export/replaced").assert_success().stdout;
+    let created = vm.sh("touch /mnt/export/replaced/from-guest").is_success();
+    vm.power_off();
+    assert_eq!(listing, "after\n");
+    assert!(
+        created,
+        "the guest could not create a file in the directory"
+    );
+    assert!(replaced.join("from-guest").exists());
+}
+
 // The waiter asks for the lock while the holder writes. The holder marks that
 // it has the lock first, so the waiter always comes second.
 #[test]

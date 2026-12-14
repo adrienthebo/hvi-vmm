@@ -5155,6 +5155,20 @@ impl VirtioFs {
         }
     }
 
+    /// Drops any cached descriptor for an absolute path inside the export,
+    /// and for everything beneath it, when `meta` shows the host has put a
+    /// different inode there.
+    ///
+    /// Every node handed to the guest, by LOOKUP or READDIRPLUS, comes with a
+    /// fresh stat of its path, so that is where a replacement made on the
+    /// host shows.
+    fn invalidate_replaced_dirs(&mut self, path: &Path, meta: &Stat) {
+        if let Ok(relative) = path.strip_prefix(&self.root) {
+            self.dirs
+                .forget_if_replaced(relative, (meta.dev(), meta.ino()));
+        }
+    }
+
     /// Drops what a mutation of `path` invalidates, by what it is.
     fn invalidate_dirs_by_type(&mut self, path: &Path, is_dir: bool) {
         if is_dir {
@@ -5269,6 +5283,7 @@ impl VirtioFs {
     }
 
     fn node_for(&mut self, path: PathBuf, meta: &Stat) -> u64 {
+        self.invalidate_replaced_dirs(&path, meta);
         let key = (meta.dev(), meta.ino());
         if let Some(node) = self.inode_ids.get(&key).copied() {
             let crowded = match self.nodes.get(&node) {
@@ -5810,8 +5825,9 @@ struct DirCache {
     /// The export root. Pinned: never evicted, and the origin of every walk.
     root: OwnedFd,
     /// The descriptor for each cached path, with the order stamp that says
-    /// which of its entries in `lru` is the live one.
-    open: HashMap<PathBuf, (OwnedFd, u64)>,
+    /// which of its entries in `lru` is the live one, and the device and
+    /// inode the descriptor is open on.
+    open: HashMap<PathBuf, (OwnedFd, u64, (u64, u64))>,
     /// Off under `CachePolicy::None`, whose contract is that every lookup
     /// reaches the host. Holding a descriptor would quietly break that: a
     /// directory replaced host-side keeps the same path and gets a new inode,
@@ -5887,7 +5903,12 @@ impl DirCache {
         if !self.caching || (grows && !room() && !self.evict_one()) {
             return Ok(self.keep_walked(relative, fd));
         }
-        self.admit(relative.to_path_buf(), fd);
+        // An entry is checked against the inode it is open on, so a directory
+        // that cannot say which inode that is stays out of the cache.
+        let Ok(meta) = Stat::of_fd(fd.as_fd()) else {
+            return Ok(self.keep_walked(relative, fd));
+        };
+        self.admit(relative.to_path_buf(), fd, (meta.dev(), meta.ino()));
         Ok(self.open.get(relative).expect("just inserted").0.as_fd())
     }
 
@@ -6034,7 +6055,7 @@ impl DirCache {
         self.compact_lru();
     }
 
-    fn admit(&mut self, relative: PathBuf, fd: OwnedFd) {
+    fn admit(&mut self, relative: PathBuf, fd: OwnedFd, key: (u64, u64)) {
         while self.open.len() >= self.limit {
             if !self.evict_one() {
                 break;
@@ -6043,7 +6064,7 @@ impl DirCache {
         self.ticks += 1;
         let tick = self.ticks;
         self.lru.push_back((relative.clone(), tick));
-        self.open.insert(relative, (fd, tick));
+        self.open.insert(relative, (fd, tick, key));
     }
 
     /// Closes the least recently used descriptor. Returns whether one went.
@@ -6121,6 +6142,22 @@ impl DirCache {
         // Whatever it has left in `lru` no longer matches an entry, so it is
         // skipped at eviction and dropped at the next compaction.
         self.open.remove(relative);
+    }
+
+    /// Drops the descriptor for `relative` and for everything beneath it when
+    /// the cached descriptor is not open on `key`, the device and inode now at
+    /// that path.
+    ///
+    /// A directory replaced on the host keeps its path and gets a new inode,
+    /// and no request tells this device. Kept, the descriptor would serve the
+    /// dead directory for as long as the cache holds it: empty to list, and
+    /// refusing every create. The inode a descriptor is open on never
+    /// changes, so the one recorded when it was cached answers without a host
+    /// call.
+    fn forget_if_replaced(&mut self, relative: &Path, key: (u64, u64)) {
+        if self.open.get(relative).is_some_and(|entry| entry.2 != key) {
+            self.forget_subtree(relative);
+        }
     }
 
     fn root_fd(&self) -> BorrowedFd<'_> {
@@ -8474,17 +8511,27 @@ mod tests {
     /// Returns the names in the first READDIRPLUS page of `node`, read with
     /// fh 0.
     fn readdirplus_names(dev: &mut VirtioFs, node: u64) -> Vec<Vec<u8>> {
+        readdirplus_entries(dev, node)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Returns each name in the first READDIRPLUS page of `node`, read with
+    /// fh 0, with the node the device handed out for it.
+    fn readdirplus_entries(dev: &mut VirtioFs, node: u64) -> Vec<(Vec<u8>, u64)> {
         let mut input = vec![0u8; 40];
         input[16..20].copy_from_slice(&4096u32.to_le_bytes());
         let out = dev.handle_fuse(&request(READDIRPLUS, node, &input), 4096 + 16);
-        let mut names = Vec::new();
+        let mut entries = Vec::new();
         let mut pos = OUT_HEADER_LEN;
         while pos + 152 <= out.len() {
             let namelen = get_u32(&out, pos + 128 + 16).unwrap() as usize;
-            names.push(out[pos + 152..pos + 152 + namelen].to_vec());
+            let name = out[pos + 152..pos + 152 + namelen].to_vec();
+            entries.push((name, get_u64(&out, pos).unwrap()));
             pos += align8(128 + 24 + namelen);
         }
-        names
+        entries
     }
 
     #[test]
@@ -8498,10 +8545,11 @@ mod tests {
         let sub_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
 
         // Served from the prepared listing: the change-time check, the
-        // parent stat, `..` and the walk that puts this directory's
-        // descriptor in the cache are the only host operations. `.` is an
-        // fstat on the descriptor the listing is read through, which costs
-        // no resolution, and neither `a` nor `b` is stat'd at all.
+        // parent stat, `..`, the walk that puts this directory's descriptor
+        // in the cache and the fstat that records its inode are the only host
+        // operations. `.` is an fstat on the descriptor the listing is read
+        // through, which costs no resolution, and neither `a` nor `b` is
+        // stat'd at all.
         dev.readahead.prepare_now(&sub);
         let spent = || HOST_META_OPS.with(std::cell::Cell::get);
         let before = spent();
@@ -8512,7 +8560,7 @@ mod tests {
         );
         assert_eq!(
             spent() - before,
-            5,
+            6,
             "a prepared listing must not stat its entries again"
         );
         assert_eq!(
@@ -13315,6 +13363,25 @@ mod tests {
         }
     }
 
+    /// Creates `name` in `parent`, open for writing, and returns its node and
+    /// handle, or the errno.
+    fn try_create(dev: &mut VirtioFs, parent: u64, name: &[u8]) -> Result<(u64, u64), i32> {
+        let mut input = vec![0u8; 16];
+        input[0..4].copy_from_slice(&LINUX_O_WRONLY.to_le_bytes());
+        input[4..8].copy_from_slice(&(S_IFREG | 0o640).to_le_bytes());
+        input.extend_from_slice(name);
+        input.push(0);
+        let out = dev.handle_fuse(&request(CREATE, parent, &input), 4096);
+        match get_u32(&out, 4).map(|e| e as i32) {
+            Some(0) => Ok((
+                get_u64(&out, OUT_HEADER_LEN).unwrap(),
+                get_u64(&out, OUT_HEADER_LEN + 128).unwrap(),
+            )),
+            Some(e) => Err(-e),
+            None => panic!("no status"),
+        }
+    }
+
     fn release_handle(dev: &mut VirtioFs, node: u64, fh: u64) {
         let mut input = vec![0u8; 24];
         input[0..8].copy_from_slice(&fh.to_le_bytes());
@@ -14327,6 +14394,52 @@ mod tests {
         for (node, fh) in held {
             release_handle(&mut dev, node, fh);
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Caches the descriptor of a directory `sub` by creating a file in it,
+    /// then deletes and recreates `sub` on the host, which tells the device
+    /// nothing. Returns the node the guest held for the replaced directory.
+    fn replace_cached_directory_on_the_host(dir: &Path, dev: &mut VirtioFs) -> u64 {
+        fs::create_dir(dir.join("sub")).unwrap();
+        let sub = lookup_node(dev, FUSE_ROOT_ID, b"sub");
+        let (node, fh) = try_create(dev, sub, b"before").unwrap();
+        release_handle(dev, node, fh);
+        assert_eq!(dev.dirs.held_count(), 1, "the directory was not cached");
+        fs::remove_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir(dir.join("sub")).unwrap();
+        sub
+    }
+
+    #[test]
+    fn directory_replaced_on_the_host_is_written_to_after_a_lookup() {
+        let (dir, mut dev) = fixture_with_access(true);
+        replace_cached_directory_on_the_host(&dir, &mut dev);
+
+        let sub = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
+        let (node, fh) = try_create(&mut dev, sub, b"after").unwrap();
+        release_handle(&mut dev, node, fh);
+
+        assert!(dir.join("sub/after").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A listing of the parent hands the guest the new directory's node with
+    // no lookup of its own.
+    #[test]
+    fn directory_replaced_on_the_host_is_written_to_after_readdirplus() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let replaced = replace_cached_directory_on_the_host(&dir, &mut dev);
+
+        let (_, sub) = readdirplus_entries(&mut dev, FUSE_ROOT_ID)
+            .into_iter()
+            .find(|(name, _)| name == b"sub")
+            .expect("sub was not listed");
+        assert_ne!(sub, replaced, "the listing handed out the replaced node");
+        let (node, fh) = try_create(&mut dev, sub, b"after").unwrap();
+        release_handle(&mut dev, node, fh);
+
+        assert!(dir.join("sub/after").exists());
         let _ = fs::remove_dir_all(dir);
     }
 
